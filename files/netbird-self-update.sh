@@ -112,16 +112,37 @@ resolve_latest() {
 HEALTH_WAIT="${NETBIRD_HEALTH_WAIT:-90}"    # seconds to wait for recovery
 HEALTH_POLL="${NETBIRD_HEALTH_POLL:-5}"
 
-daemon_running_now() { pgrep -f 'netbird[^ ]* service' >/dev/null 2>&1; }
+# Anchored: the cmdline must START with the netbird binary itself, i.e. the
+# daemon after the wrapper exec'd it (/tmp/netbird-runtime/netbird service run)
+# or the plain-layout /usr/sbin/netbird. The old unanchored pattern also
+# matched the wrapper shell still extracting (/bin/sh /usr/sbin/netbird service
+# run ...) and any shell whose command line merely mentioned it, so the health
+# check could pass with no daemon running.
+daemon_pid_now() { pgrep -f '^[^ ]*/netbird service run' 2>/dev/null | head -n1; }
+# Version reported by the RUNNING daemon (not the payload on flash). Uses
+# --json: the text output omits "Daemon version" while the peer is NeedsLogin.
+daemon_version_now() {
+    timeout 15 "$PLAIN_BIN" status --json 2>/dev/null \
+        | sed -n 's/.*"daemonVersion": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1
+}
 mgmt_connected_now() {
     timeout 15 "$PLAIN_BIN" status 2>/dev/null | grep -qi 'management: *connected'
 }
-health_ok() {   # $1 = "connected" to also require the management session
+# health_ok <daemon|connected> [expected_version] [old_pid]
+# "connected" also requires the management session. procd's restart returns
+# before the old daemon has exited (it takes a few seconds), so without the
+# old_pid and version checks the dying OLD process passed the check: a new
+# binary that never started was reported as a successful update, and the
+# rollback never ran.
+health_ok() {
     waited=0
     while [ "$waited" -lt "$HEALTH_WAIT" ]; do
-        if daemon_running_now; then
-            [ "$1" = "connected" ] || return 0
-            mgmt_connected_now && return 0
+        pid="$(daemon_pid_now)"
+        if [ -n "$pid" ] && [ "$pid" != "${3:-}" ]; then
+            if [ -z "${2:-}" ] || [ "$(daemon_version_now)" = "$2" ]; then
+                [ "$1" = "connected" ] || return 0
+                mgmt_connected_now && return 0
+            fi
         fi
         sleep "$HEALTH_POLL"
         waited=$((waited + HEALTH_POLL))
@@ -191,6 +212,11 @@ restore_payload() {
 }
 
 cmd_run() {
+    # The restart at the end drops the tunnel. When this is run by hand from an
+    # SSH session over NetBird, that session dies and its SIGHUP would kill the
+    # updater before the health check and the rollback. Ignored signals are
+    # inherited by the children (init script, wrapper, daemon restart).
+    trap '' HUP
     : > "$LOG"
     log "Starting direct NetBird binary update."
     cur="$(installed_version)"
@@ -312,10 +338,12 @@ cmd_run() {
         rm -rf "$RUNTIME_DIR"      # force the wrapper to re-extract the new binary
     fi
 
-    log "Restarting netbird daemon ..."
+    old_pid="$(daemon_pid_now)"
+    log "Restarting netbird daemon (old pid ${old_pid:-none}) ..."
     "$INIT" restart >> "$LOG" 2>&1 || log "WARNING: daemon restart returned non-zero."
 
-    if health_ok "$health_want"; then
+    if health_ok "$health_want" "$latest" "$old_pid"; then
+        log "New daemon pid $(daemon_pid_now), running $(daemon_version_now)."
         rm -rf "$PREV_DIR"
         log "Health check OK (${health_want})."
         log "DONE: netbird updated to ${latest}."
@@ -352,7 +380,7 @@ cmd_run() {
     fi
     rm -rf "$PREV_DIR"
     rm -f "$CACHE"
-    if health_ok "$health_want"; then
+    if health_ok "$health_want" "$cur"; then
         log "Rollback complete: netbird ${cur:-previous} is healthy again."
     else
         log "WARNING: rollback finished but the health check still fails; inspect manually."
